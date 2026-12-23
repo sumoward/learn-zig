@@ -1,0 +1,24 @@
+$ omarchy-sysmon --proc-root examples/proc --sys-root examples/sys --sample-ms 0
+CPU    16.5%  (load 0.52 0.58 0.59)
+Memory 50.0%  (7.8 of 15.6 GiB available)
+Swap   4.0 of 4.0 GiB free
+Battery 87% (charging)
+Uptime 1d 1h 1m
+Status normal
+
+$ omarchy-sysmon --proc-root examples/proc --sys-root examples/sys --sample-ms 0 --json
+{
+  "cpu_percent": 16.5,
+  "mem_used_percent": 50.0,
+  "mem_total_kb": 16384000,
+  "mem_available_kb": 8192000,
+  "load_1": 0.52,
+  "load_5": 0.58,
+  "load_15": 0.59,
+  "uptime_seconds": 90061,
+  "battery_percent": 87,
+  "battery_state": "charging",
+  "status": "normal"
+}
+$ omarchy-sysmon --waybar   # Waybar custom-module JSON (fixture roots shown)
+{"text":"CPU 16% · RAM 50% · BAT 87%","tooltip":"CPU    16.5%  (load 0.52 0.58 0.59)\nMemory 50.0%  (7.8 of 15.6 GiB available)\nSwap   4.0 of 4.0 GiB free\nBattery 87% (charging)\nUptime 1d 1h 1m\nStatus normal","class":"normal","percentage":16}

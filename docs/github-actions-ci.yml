@@ -1,0 +1,16 @@
+# Staged here because the GitHub App used to push this repo cannot write
+# .github/workflows/. Move to .github/workflows/ci.yml to enable.
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - run: zig build test --summary all
+      - run: zig build -Doptimize=ReleaseSafe
+      - run: ./zig-out/bin/omarchy-sysmon --proc-root examples/proc --sys-root examples/sys --sample-ms 0
+      - run: ./zig-out/bin/omarchy-sysmon --proc-root examples/proc --sys-root examples/sys --sample-ms 0 --waybar
