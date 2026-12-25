@@ -54,6 +54,7 @@ pub fn main() !void {
         const message = switch (err) {
             error.MissingValue => "expected a value after the option",
             error.InvalidSampleInterval => "--sample-ms requires a nonnegative integer that fits in nanoseconds",
+            error.InvalidStatePath => "--state-file requires a file path without a trailing slash",
             error.UnknownArgument => "unknown argument",
         };
         try std.io.getStdErr().writer().print("omarchy-sysmon: {s}\n", .{message});
@@ -99,7 +100,9 @@ fn parseArgs(args: []const []const u8) !?Options {
             opts.sample_ns = std.math.mul(u64, ms, std.time.ns_per_ms) catch return error.InvalidSampleInterval;
         } else if (std.mem.eql(u8, arg, "--state-file")) {
             i += 1;
-            opts.state_file = try optionValue(args, i);
+            const path = try optionValue(args, i);
+            if (std.fs.path.isSep(path[path.len - 1])) return error.InvalidStatePath;
+            opts.state_file = path;
         } else if (std.mem.eql(u8, arg, "--proc-root")) {
             i += 1;
             opts.proc_root = try optionValue(args, i);
@@ -241,6 +244,10 @@ test "parseArgs reports missing values, bad intervals and unknown flags" {
     const opts = (try parseArgs(&.{ "--sample-ms", "18446744073709" })).?;
     try testing.expectEqual(@as(u64, 18446744073709 * std.time.ns_per_ms), opts.sample_ns);
     try testing.expectError(error.UnknownArgument, parseArgs(&.{"--bogus"}));
+}
+
+test "parseArgs rejects a state file path with a trailing slash" {
+    try testing.expectError(error.InvalidStatePath, parseArgs(&.{ "--state-file", "cache/cpu.state/" }));
 }
 
 test "writeState replaces the destination atomically" {

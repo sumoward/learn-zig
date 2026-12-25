@@ -73,6 +73,11 @@ def main():
         assert decode(run(*args_with_state))["cpu_percent"] == 10
         assert state.read_text() == "10 100\n"
         assert "FileNotFound" in run(*args, "--state-file", temp / "missing/state", exit_code=1)
+        invalid_state = temp / "invalid.state"
+        assert "--state-file requires a file path without a trailing slash" in run(
+            *args, "--state-file", f"{invalid_state}/", exit_code=2
+        )
+        assert not invalid_state.exists()
     print("PASS: sequential state, parser failure preserves baseline, and write error exits nonzero")
 
 
