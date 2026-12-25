@@ -16,15 +16,19 @@ standard library only.
 
 ## Run it
 
-Requires Zig 0.14.1 (the version this was built and tested with; Zig's
-standard library still moves between releases, so the pin matters).
+Requires **Linux** for live metrics from `/proc` and `/sys`. Omarchy and
+Waybar are optional. Download **Zig 0.14.1** for your Linux architecture from
+the [official downloads page](https://ziglang.org/download/#release-0.14.1),
+extract it, and add the directory containing `zig` to your `PATH`. Check the
+version before building: Zig's standard library changes between releases.
 
 ```sh
+zig version                              # must print 0.14.1
 zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/omarchy-sysmon              # human summary, 250 ms CPU sample
 ./zig-out/bin/omarchy-sysmon --json       # full JSON snapshot
 ./zig-out/bin/omarchy-sysmon --waybar     # Waybar custom-module JSON
-zig build test                            # 15 unit tests, leak-checked
+zig build test                            # tests for the monitor and CLI
 ```
 
 CPU percentage needs two samples. By default the program sleeps
@@ -32,7 +36,9 @@ CPU percentage needs two samples. By default the program sleeps
 `--state-file`: each run diffs against the previous run's counters stored in
 that file and rewrites it, so there is no blocking sleep on every refresh and
 the interval is Waybar's own. The first state-file run reports the since-boot
-average. `--sample-ms 0` also reports the since-boot average.
+average, as does a run with invalid saved counters or counters that went
+backwards. Unchanged counters report 0%. Without a state file,
+`--sample-ms 0` reports the since-boot average.
 
 `--proc-root` / `--sys-root` point the reader at fixture trees, so the
 program runs deterministically against [`examples/`](examples/):
@@ -43,14 +49,36 @@ program runs deterministically against [`examples/`](examples/):
 
 ## Waybar
 
+Build and install as your regular user:
+
+```sh
+zig build -Doptimize=ReleaseSafe
+install -d "$HOME/.local/bin"
+install -m 0755 zig-out/bin/omarchy-sysmon "$HOME/.local/bin/omarchy-sysmon"
+mkdir -p "$HOME/.cache"
+install -d -m 0700 "$HOME/.cache/omarchy-sysmon"
+```
+
+Make sure Waybar's session has `$HOME/.local/bin` on `PATH` (check
+`command -v omarchy-sysmon`), or use the binary's absolute path in `exec`.
+In your active Waybar config (usually `~/.config/waybar/config.jsonc` or
+`~/.config/waybar/config`), add the `custom/sysmon` block at the top level
+of the bar configuration that you want to use. Add `"custom/sysmon"` to
+that bar's `modules-left`, `modules-center`, or `modules-right` array.
+
 ```jsonc
 "custom/sysmon": {
-  "exec": "omarchy-sysmon --waybar --state-file ~/.cache/omarchy-sysmon.state",
+  "exec": "omarchy-sysmon --waybar --state-file \"$HOME/.cache/omarchy-sysmon/cpu.state\"",
   "return-type": "json",
   "interval": 5,
   "tooltip": true
 }
 ```
+
+Restart Waybar to load the config. Each module instance should have its
+own state file in the private directory. Atomic replacement prevents
+partial reads; it does not coordinate multiple writers. A failed state
+write exits nonzero instead of silently giving up.
 
 The `class` field is `normal`, `warning` (CPU or memory ≥ 75%, or battery
 ≤ 30% while discharging) or `critical` (≥ 90%, or battery ≤ 15% while
@@ -69,7 +97,7 @@ Battery 87% (charging)
 Uptime 1d 1h 1m
 Status normal
 
-$ omarchy-sysmon --waybar
+$ omarchy-sysmon --waybar --proc-root examples/proc --sys-root examples/sys --sample-ms 0
 {"text":"CPU 16% · RAM 50% · BAT 87%","tooltip":"CPU    16.5% ...","class":"normal","percentage":16}
 ```
 
@@ -80,18 +108,36 @@ $ omarchy-sysmon --waybar
 - `src/main.zig` — argument parsing, file reading, the arena allocator.
 - `build.zig` — the build script is Zig too; no libc is linked.
 - `examples/` — fixture `/proc` and `/sys` trees and captured demo output.
-- `wiki/` — wiki seed pages (Home, Ideas, AI-Lessons-Learned, Build-Log).
-- `docs/github-actions-ci.yml` — CI workflow, staged here because the
-  pushing GitHub App cannot write `.github/workflows/`; move it to
-  `.github/workflows/ci.yml` to enable.
+- [`tests/cli_smoke.py`](tests/cli_smoke.py) — end-to-end fixture checks against
+  the built binary.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — formatting, unit
+  tests, ReleaseSafe build, and CLI smoke checks on Ubuntu.
+
+## Learn Zig with this project
+
+Follow the seven [hands-on lessons](docs/lessons.md) in order:
+
+1. Start in [`build.zig`](build.zig): run `zig build test --summary all`, then
+   forward `--help` via `zig build run -- --help`.
+2. Trace file reads in [`src/main.zig`](src/main.zig) into the string slices
+   parsed by [`src/monitor.zig`](src/monitor.zig). Try a missing battery and
+   a malformed required metric; compare the results.
+3. Follow an allocator from `main` into `formatHuman` and its tests. Then
+   run the ReleaseSafe build with an overflowing `--sample-ms` and check
+   for a diagnostic instead of a panic.
+4. Add an assertion for a field assigned by the `comptime` meminfo table,
+   then step through two fixture runs using the same state file.
 
 ## Documentation
 
-- Wiki: https://github.com/sumoward/learn-zig/wiki
-- AI lessons learned: https://github.com/sumoward/learn-zig/wiki/AI-Lessons-Learned
-
-Seed pages for the wiki are kept in [`wiki/`](wiki/) in this repository until
-they are published to the GitHub wiki.
+The source pages in [`wiki/`](wiki/) are ready to publish once the
+[GitHub wiki's first page](https://github.com/sumoward/learn-zig/wiki) is
+created. Read them directly in the repository for now:
+[Home](wiki/Home.md), [Setup and Build](wiki/Setup-and-Build.md),
+[Topics and Structure](wiki/Topics-and-Structure.md),
+[Learning Notes](wiki/Learning-Notes.md),
+[AI Lessons Learned](wiki/AI-Lessons-Learned.md), and
+[Sidebar](wiki/_Sidebar.md).
 
 ## Contributing
 

@@ -22,7 +22,7 @@ const Options = struct {
     mode: enum { human, json, waybar } = .human,
     proc_root: []const u8 = "/proc",
     sys_root: []const u8 = "/sys",
-    sample_ms: u64 = 250,
+    sample_ns: u64 = 250 * std.time.ns_per_ms,
     state_file: ?[]const u8 = null,
 };
 
@@ -37,6 +37,7 @@ const usage =
     \\  --proc-root P  read proc files under P instead of /proc (fixtures)
     \\  --sys-root P   read sys files under P instead of /sys (fixtures)
     \\  -h, --help     this help
+    \\  Prefix paths beginning with -- (or named -h) with ./.
     \\
 ;
 
@@ -49,7 +50,13 @@ pub fn main() !void {
     const allocator = arena.allocator();
 
     const args = try std.process.argsAlloc(allocator);
-    const options = parseArgs(args[1..]) catch {
+    const options = parseArgs(args[1..]) catch |err| {
+        const message = switch (err) {
+            error.MissingValue => "expected a value after the option",
+            error.InvalidSampleInterval => "--sample-ms requires a nonnegative integer that fits in nanoseconds",
+            error.UnknownArgument => "unknown argument",
+        };
+        try std.io.getStdErr().writer().print("omarchy-sysmon: {s}\n", .{message});
         try std.io.getStdErr().writeAll(usage);
         std.process.exit(2);
     };
@@ -87,25 +94,32 @@ fn parseArgs(args: []const []const u8) !?Options {
             opts.mode = .json;
         } else if (std.mem.eql(u8, arg, "--sample-ms")) {
             i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.sample_ms = std.fmt.parseInt(u64, args[i], 10) catch return error.InvalidValue;
+            const value = try optionValue(args, i);
+            const ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidSampleInterval;
+            opts.sample_ns = std.math.mul(u64, ms, std.time.ns_per_ms) catch return error.InvalidSampleInterval;
         } else if (std.mem.eql(u8, arg, "--state-file")) {
             i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.state_file = args[i];
+            opts.state_file = try optionValue(args, i);
         } else if (std.mem.eql(u8, arg, "--proc-root")) {
             i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.proc_root = args[i];
+            opts.proc_root = try optionValue(args, i);
         } else if (std.mem.eql(u8, arg, "--sys-root")) {
             i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.sys_root = args[i];
+            opts.sys_root = try optionValue(args, i);
         } else {
             return error.UnknownArgument;
         }
     }
     return opts;
+}
+
+fn optionValue(args: []const []const u8, i: usize) error{MissingValue}![]const u8 {
+    if (i >= args.len) return error.MissingValue;
+    const value = args[i];
+    if (value.len == 0 or std.mem.startsWith(u8, value, "--") or std.mem.eql(u8, value, "-h")) {
+        return error.MissingValue;
+    }
+    return value;
 }
 
 fn readUnder(allocator: std.mem.Allocator, root: []const u8, sub_path: []const u8) ![]u8 {
@@ -118,61 +132,164 @@ fn collect(allocator: std.mem.Allocator, opts: Options) !monitor.Snapshot {
     const stat_text = try readUnder(allocator, opts.proc_root, "stat");
     const current = try monitor.parseCpuTimes(stat_text);
 
+    const cwd = std.fs.cwd();
     const cpu_percent = if (opts.state_file) |path| blk: {
-        const previous = readState(allocator, path);
-        // Write the new sample even if reading the old one failed, so the
-        // next run always has something fresh to diff against.
-        writeState(allocator, path, current) catch {};
-        break :blk if (previous) |prev|
-            monitor.cpuPercent(prev, current)
-        else
-            current.sinceBootPercent();
+        const previous = try readState(allocator, cwd, path);
+        break :blk if (previous) |prev| monitor.cpuPercent(prev, current) else current.sinceBootPercent();
     } else blk: {
-        if (opts.sample_ms == 0) break :blk current.sinceBootPercent();
-        std.time.sleep(opts.sample_ms * std.time.ns_per_ms);
+        if (opts.sample_ns == 0) break :blk current.sinceBootPercent();
+        std.time.sleep(opts.sample_ns);
         const second_text = try readUnder(allocator, opts.proc_root, "stat");
         const second = try monitor.parseCpuTimes(second_text);
         break :blk monitor.cpuPercent(current, second);
     };
 
-    return .{
+    const snapshot = monitor.Snapshot{
         .cpu_percent = cpu_percent,
         .mem = try monitor.parseMemInfo(try readUnder(allocator, opts.proc_root, "meminfo")),
         .load = try monitor.parseLoadAvg(try readUnder(allocator, opts.proc_root, "loadavg")),
         .uptime_seconds = try monitor.parseUptime(try readUnder(allocator, opts.proc_root, "uptime")),
-        .battery = readBattery(allocator, opts.sys_root),
+        .battery = try readBattery(allocator, cwd, opts.sys_root),
     };
+    if (opts.state_file) |path| try writeState(allocator, cwd, path, current);
+    return snapshot;
 }
 
-fn readState(allocator: std.mem.Allocator, path: []const u8) ?monitor.CpuTimes {
-    const text = std.fs.cwd().readFileAlloc(allocator, path, 4096) catch return null;
+fn readState(allocator: std.mem.Allocator, dir: std.fs.Dir, path: []const u8) error{OutOfMemory}!?monitor.CpuTimes {
+    const text = (try readOptionalFile(allocator, dir, path, 4096)) orelse return null;
+    defer allocator.free(text);
     return monitor.CpuTimes.parseState(text) catch null;
 }
 
-fn writeState(allocator: std.mem.Allocator, path: []const u8, times: monitor.CpuTimes) !void {
+fn writeState(allocator: std.mem.Allocator, dir: std.fs.Dir, path: []const u8, times: monitor.CpuTimes) !void {
     const text = try times.formatState(allocator);
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = text });
+    defer allocator.free(text);
+    var file = try dir.atomicFile(path, .{ .mode = 0o600 });
+    defer file.deinit();
+    try file.file.writeAll(text);
+    try file.finish();
 }
 
-/// First power-supply entry that has a capacity file wins. Any failure —
-/// no /sys/class/power_supply, no battery, unreadable files — is simply
-/// "no battery", which is a normal state for a desktop, not an error.
-fn readBattery(allocator: std.mem.Allocator, sys_root: []const u8) ?monitor.Battery {
-    var root = std.fs.cwd().openDir(sys_root, .{}) catch return null;
+fn readOptionalFile(allocator: std.mem.Allocator, dir: std.fs.Dir, path: []const u8, limit: usize) error{OutOfMemory}!?[]u8 {
+    return dir.readFileAlloc(allocator, path, limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+fn isBattery(allocator: std.mem.Allocator, dir: std.fs.Dir) error{OutOfMemory}!?bool {
+    const kind = dir.readFileAlloc(allocator, "type", 64) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return null,
+        else => return false,
+    };
+    defer allocator.free(kind);
+    return std.mem.eql(u8, std.mem.trim(u8, kind, " \t\r\n"), "Battery");
+}
+
+fn readBattery(allocator: std.mem.Allocator, base: std.fs.Dir, sys_root: []const u8) error{OutOfMemory}!?monitor.Battery {
+    var root = base.openDir(sys_root, .{}) catch return null;
     defer root.close();
     var supplies = root.openDir("class/power_supply", .{ .iterate = true }) catch return null;
     defer supplies.close();
 
+    var fallback: ?monitor.Battery = null;
     var it = supplies.iterate();
-    while (it.next() catch return null) |entry| {
+    while (it.next() catch null) |entry| {
         if (entry.kind != .directory and entry.kind != .sym_link) continue;
         var dir = supplies.openDir(entry.name, .{}) catch continue;
         defer dir.close();
-        const capacity = dir.readFileAlloc(allocator, "capacity", 64) catch continue;
-        const status = dir.readFileAlloc(allocator, "status", 64) catch "Unknown";
-        if (monitor.parseBattery(capacity, status)) |battery| {
-            return battery;
-        } else |_| continue;
+        const typed_battery = try isBattery(allocator, dir);
+        if (!(typed_battery orelse (fallback == null))) continue;
+        const capacity = (try readOptionalFile(allocator, dir, "capacity", 64)) orelse continue;
+        defer allocator.free(capacity);
+        const status = try readOptionalFile(allocator, dir, "status", 64);
+        defer if (status) |bytes| allocator.free(bytes);
+        const battery = monitor.parseBattery(capacity, status orelse "Unknown") catch continue;
+        if (typed_battery == true) return battery;
+        fallback = battery;
     }
-    return null;
+    return fallback;
+}
+
+const testing = std.testing;
+
+test {
+    _ = monitor;
+}
+
+test "parseArgs uses defaults and converts milliseconds once" {
+    const defaults = (try parseArgs(&.{})).?;
+    try testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), defaults.sample_ns);
+    const opts = (try parseArgs(&.{ "--json", "--sample-ms", "0", "--state-file", "./--state" })).?;
+    try testing.expectEqual(@as(u64, 0), opts.sample_ns);
+    try testing.expect(opts.mode == .json);
+    try testing.expectEqualStrings("./--state", opts.state_file.?);
+    try testing.expectEqual(null, try parseArgs(&.{"--help"}));
+}
+
+test "parseArgs reports missing values, bad intervals and unknown flags" {
+    for ([_][]const u8{ "--sample-ms", "--state-file", "--proc-root", "--sys-root" }) |flag| {
+        try testing.expectError(error.MissingValue, parseArgs(&.{flag}));
+        try testing.expectError(error.MissingValue, parseArgs(&.{ flag, "--json" }));
+        try testing.expectError(error.MissingValue, parseArgs(&.{ flag, "-h" }));
+        try testing.expectError(error.MissingValue, parseArgs(&.{ flag, "" }));
+    }
+    for ([_][]const u8{ "-1", "slow", "18446744073710", "18446744073709551616" }) |value| {
+        try testing.expectError(error.InvalidSampleInterval, parseArgs(&.{ "--sample-ms", value }));
+    }
+    const opts = (try parseArgs(&.{ "--sample-ms", "18446744073709" })).?;
+    try testing.expectEqual(@as(u64, 18446744073709 * std.time.ns_per_ms), opts.sample_ns);
+    try testing.expectError(error.UnknownArgument, parseArgs(&.{"--bogus"}));
+}
+
+test "writeState replaces the destination atomically" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const before = monitor.CpuTimes{ .busy = 5, .total = 10 };
+    const after = monitor.CpuTimes{ .busy = 10, .total = 100 };
+    try testing.expectEqual(null, try readState(testing.allocator, tmp.dir, "state"));
+    try writeState(testing.allocator, tmp.dir, "state", before);
+    var old_file = try tmp.dir.openFile("state", .{});
+    defer old_file.close();
+    try writeState(testing.allocator, tmp.dir, "state", after);
+    const old_text = try old_file.readToEndAlloc(testing.allocator, 64);
+    defer testing.allocator.free(old_text);
+    try testing.expectEqual(before, try monitor.CpuTimes.parseState(old_text));
+    try testing.expectEqual(after, (try readState(testing.allocator, tmp.dir, "state")).?);
+}
+
+test "writeState reports errors and cleans up a failed replacement" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const times = monitor.CpuTimes{ .busy = 5, .total = 10 };
+    try testing.expectError(error.FileNotFound, writeState(testing.allocator, tmp.dir, "missing/state", times));
+    try tmp.dir.makeDir("state-dir");
+    try testing.expectError(error.IsDir, writeState(testing.allocator, tmp.dir, "state-dir", times));
+    var entries = tmp.dir.iterate();
+    try testing.expectEqualStrings("state-dir", (try entries.next()).?.name);
+    try testing.expectEqual(null, try entries.next());
+}
+
+test "readBattery prefers a typed battery and propagates allocation failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(null, try readBattery(testing.allocator, tmp.dir, "."));
+    const supplies = "class/power_supply";
+    try tmp.dir.makePath(supplies ++ "/legacy");
+    try tmp.dir.makePath(supplies ++ "/mains");
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/legacy/capacity", .data = "25\n" });
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/mains/capacity", .data = "100\n" });
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/mains/type", .data = "Mains\n" });
+    const legacy = (try readBattery(testing.allocator, tmp.dir, ".")).?;
+    try testing.expectEqual(@as(u8, 25), legacy.percent);
+    try testing.expectEqual(monitor.BatteryState.unknown, legacy.state);
+    try tmp.dir.makePath(supplies ++ "/battery");
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/battery/type", .data = "Battery\n" });
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/battery/capacity", .data = "75\n" });
+    try tmp.dir.writeFile(.{ .sub_path = supplies ++ "/battery/status", .data = "Charging\n" });
+    const battery = (try readBattery(testing.allocator, tmp.dir, ".")).?;
+    try testing.expectEqual(@as(u8, 75), battery.percent);
+    try testing.expectEqual(monitor.BatteryState.charging, battery.state);
+    try testing.expectError(error.OutOfMemory, readBattery(testing.failing_allocator, tmp.dir, "."));
 }

@@ -35,6 +35,7 @@ pub const CpuTimes = struct {
         var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
         const busy = try parseU64(it.next() orelse return error.InvalidFormat);
         const total = try parseU64(it.next() orelse return error.InvalidFormat);
+        if (it.next() != null or busy > total) return error.InvalidFormat;
         return .{ .busy = busy, .total = total };
     }
 };
@@ -124,8 +125,14 @@ fn parseU64(text: []const u8) ParseError!u64 {
     return std.fmt.parseInt(u64, text, 10) catch return error.InvalidFormat;
 }
 
-fn parseF64(text: []const u8) ParseError!f64 {
-    return std.fmt.parseFloat(f64, text) catch return error.InvalidFormat;
+fn parseLoad(text: []const u8) ParseError!f64 {
+    const load = std.fmt.parseFloat(f64, text) catch return error.InvalidFormat;
+    if (load < 0 or std.math.isNan(load) or std.math.isInf(load)) return error.InvalidFormat;
+    return load;
+}
+
+fn addCounters(a: u64, b: u64) ParseError!u64 {
+    return std.math.add(u64, a, b) catch return error.InvalidFormat;
 }
 
 /// Parse the aggregate cpu line: "cpu  user nice system idle iowait irq
@@ -146,19 +153,19 @@ pub fn parseCpuTimes(text: []const u8) ParseError!CpuTimes {
         if (count < 5) return error.InvalidFormat;
         // user, nice, system, irq, softirq, steal are busy;
         // idle and iowait are not.
-        const busy = values[0] + values[1] + values[2] + values[5] + values[6] + values[7];
-        const idle = values[3] + values[4];
-        return .{ .busy = busy, .total = busy + idle };
+        var busy: u64 = 0;
+        for ([_]usize{ 0, 1, 2, 5, 6, 7 }) |i| busy = try addCounters(busy, values[i]);
+        const idle = try addCounters(values[3], values[4]);
+        return .{ .busy = busy, .total = try addCounters(busy, idle) };
     }
     return error.MissingField;
 }
 
-/// CPU percentage between two samples. A zero total delta (same fixture read
-/// twice, or a very short interval) is 0%, not a division by zero.
+/// A regressed counter falls back to the since-boot average. An unchanged
+/// total (e.g. a very short interval) reports 0%, not a division by zero.
 pub fn cpuPercent(previous: CpuTimes, current: CpuTimes) f64 {
-    const total_delta = current.total -| previous.total;
-    if (total_delta == 0) return 0;
-    return percent(current.busy -| previous.busy, total_delta);
+    if (current.total < previous.total or current.busy < previous.busy) return current.sinceBootPercent();
+    return percent(current.busy - previous.busy, current.total - previous.total);
 }
 
 /// Parse the fields we need out of /proc/meminfo. The key list is comptime:
@@ -195,18 +202,29 @@ pub fn parseMemInfo(text: []const u8) ParseError!MemInfo {
 pub fn parseLoadAvg(text: []const u8) ParseError!LoadAvg {
     var fields = std.mem.tokenizeAny(u8, text, " \t\r\n");
     return .{
-        .one = try parseF64(fields.next() orelse return error.InvalidFormat),
-        .five = try parseF64(fields.next() orelse return error.InvalidFormat),
-        .fifteen = try parseF64(fields.next() orelse return error.InvalidFormat),
+        .one = try parseLoad(fields.next() orelse return error.InvalidFormat),
+        .five = try parseLoad(fields.next() orelse return error.InvalidFormat),
+        .fifteen = try parseLoad(fields.next() orelse return error.InvalidFormat),
     };
 }
 
 /// /proc/uptime is "seconds_up seconds_idle", both fractional.
 pub fn parseUptime(text: []const u8) ParseError!u64 {
     var fields = std.mem.tokenizeAny(u8, text, " \t\r\n");
-    const seconds = try parseF64(fields.next() orelse return error.InvalidFormat);
-    if (seconds < 0) return error.InvalidFormat;
-    return @intFromFloat(seconds);
+    const seconds = fields.next() orelse return error.InvalidFormat;
+    var parts = std.mem.splitScalar(u8, seconds, '.');
+    const whole = parts.first();
+    if (!isDecimal(whole)) return error.InvalidFormat;
+    if (parts.next()) |fraction| {
+        if (!isDecimal(fraction) or parts.next() != null) return error.InvalidFormat;
+    }
+    return parseU64(whole);
+}
+
+fn isDecimal(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
 }
 
 pub fn parseBattery(capacity_text: []const u8, status_text: []const u8) ParseError!Battery {
@@ -365,6 +383,14 @@ test "parseCpuTimes errors when there is no aggregate line" {
     try testing.expectError(error.InvalidFormat, parseCpuTimes("cpu  a b c d e\n"));
 }
 
+test "parseCpuTimes rejects overflowing counter sums" {
+    try testing.expectError(error.InvalidFormat, parseCpuTimes("cpu 18446744073709551615 1 0 0 0"));
+    try testing.expectError(error.InvalidFormat, parseCpuTimes("cpu 0 0 0 18446744073709551615 1"));
+    try testing.expectError(error.InvalidFormat, parseCpuTimes("cpu 18446744073709551615 0 0 1 0"));
+    const max = try parseCpuTimes("cpu 18446744073709551615 0 0 0 0");
+    try testing.expectEqual(std.math.maxInt(u64), max.total);
+}
+
 test "cpuPercent diffs two samples" {
     const prev = CpuTimes{ .busy = 1620, .total = 9820 };
     const cur = CpuTimes{ .busy = 1870, .total = 10820 };
@@ -377,6 +403,12 @@ test "cpuPercent with no elapsed jiffies is zero, not NaN" {
     try testing.expectEqual(@as(f64, 0), cpuPercent(times, times));
 }
 
+test "cpuPercent falls back when either counter regresses" {
+    const current = CpuTimes{ .busy = 25, .total = 100 };
+    try testing.expectEqual(@as(f64, 25), cpuPercent(.{ .busy = 20, .total = 200 }, current));
+    try testing.expectEqual(@as(f64, 25), cpuPercent(.{ .busy = 30, .total = 50 }, current));
+}
+
 test "sinceBootPercent and state round-trip" {
     const times = CpuTimes{ .busy = 250, .total = 1000 };
     try testing.expectApproxEqAbs(@as(f64, 25.0), times.sinceBootPercent(), 0.001);
@@ -386,6 +418,12 @@ test "sinceBootPercent and state round-trip" {
     try testing.expectEqualStrings("250 1000\n", text);
     try testing.expectEqual(times, try CpuTimes.parseState(text));
     try testing.expectError(error.InvalidFormat, CpuTimes.parseState("soon\n"));
+}
+
+test "parseState rejects empty or inconsistent state" {
+    try testing.expectError(error.InvalidFormat, CpuTimes.parseState(""));
+    try testing.expectError(error.InvalidFormat, CpuTimes.parseState("1 2 extra\n"));
+    try testing.expectError(error.InvalidFormat, CpuTimes.parseState("3 2\n"));
 }
 
 const sample_meminfo =
@@ -418,6 +456,23 @@ test "parseLoadAvg and parseUptime" {
 
     try testing.expectEqual(@as(u64, 90061), try parseUptime("90061.42 700000.10\n"));
     try testing.expectError(error.InvalidFormat, parseUptime("-5 0\n"));
+}
+
+test "parseLoadAvg requires finite nonnegative values" {
+    for ([_][]const u8{ "", "NaN 0 0", "0 inf 0", "0 0 -inf", "0 0 -0.1" }) |text| {
+        try testing.expectError(error.InvalidFormat, parseLoadAvg(text));
+    }
+    const load = try parseLoadAvg("0 0 0");
+    try testing.expectEqual(@as(f64, 0), load.one);
+}
+
+test "parseUptime truncates only a valid decimal fraction without rounding" {
+    try testing.expectEqual(@as(u64, 0), try parseUptime("0"));
+    try testing.expectEqual(@as(u64, 9007199254740993), try parseUptime("9007199254740993.42 0"));
+    try testing.expectEqual(std.math.maxInt(u64), try parseUptime("18446744073709551615.99 0"));
+    for ([_][]const u8{ "", "inf", "NaN", "-0.1", ".5", "1.", "1.2.3", "1.2e3", "1.2_3", "18446744073709551616" }) |text| {
+        try testing.expectError(error.InvalidFormat, parseUptime(text));
+    }
 }
 
 test "parseBattery handles sysfs spellings" {
