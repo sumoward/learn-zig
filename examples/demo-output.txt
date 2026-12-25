@@ -20,5 +20,5 @@ $ omarchy-sysmon --proc-root examples/proc --sys-root examples/sys --sample-ms 0
   "battery_state": "charging",
   "status": "normal"
 }
-$ omarchy-sysmon --waybar   # Waybar custom-module JSON (fixture roots shown)
+$ omarchy-sysmon --waybar --proc-root examples/proc --sys-root examples/sys --sample-ms 0
 {"text":"CPU 16% · RAM 50% · BAT 87%","tooltip":"CPU    16.5%  (load 0.52 0.58 0.59)\nMemory 50.0%  (7.8 of 15.6 GiB available)\nSwap   4.0 of 4.0 GiB free\nBattery 87% (charging)\nUptime 1d 1h 1m\nStatus normal","class":"normal","percentage":16}

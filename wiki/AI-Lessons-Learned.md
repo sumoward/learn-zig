@@ -5,11 +5,12 @@ What the AI got wrong, and what Zig taught, building omarchy-sysmon
 
 ## What Zig taught
 
-- **Allocators are values you pass around.** Every allocating function
-  takes an `Allocator` and returns memory the caller owns. `main` uses one
-  `ArenaAllocator` freed in a single `defer` — right for a short-lived CLI —
-  while the tests use `std.testing.allocator`, which fails the test on any
-  leak. Same code, two allocation strategies, chosen by the caller.
+- **Allocators are values you pass around.** Each formatter takes an
+  `Allocator` and gives the caller
+  ownership of that text. `main` uses an `ArenaAllocator` for short-lived
+  CLI data. Its `defer` runs on return, not on `std.process.exit`; in that
+  case Linux reclaims the process memory. Formatter tests use
+  `std.testing.allocator` to detect leaks.
 - **Error unions, not exceptions.** Parsers return `ParseError!CpuTimes`;
   `try` propagates, `catch` handles, and "no battery" is modelled as an
   optional (`?Battery`) rather than an error, because a desktop without a
@@ -25,9 +26,9 @@ What the AI got wrong, and what Zig taught, building omarchy-sysmon
 - **No libc, no runtime.** `link_libc` defaults to false; the ReleaseSafe
   binary is a statically linked ELF that talks to the kernel directly —
   exactly what a status-bar module wants.
-- **Saturating arithmetic is spelled out.** Counter diffs use `-|` so a
-  wrapped or reset counter yields 0 instead of underflowing (which would
-  panic in safe build modes).
+- **A reset is not a zero delta.** The original saturating subtraction
+  could turn a counter reset into 0%. Now regression falls back to the
+  since-boot value, while an unchanged total still reports 0%.
 - **The build script is Zig.** `build.zig` is ordinary code run at compile
   time; `zig fmt` formats everything canonically, ending style debates.
 
@@ -53,6 +54,28 @@ What the AI got wrong, and what Zig taught, building omarchy-sysmon
   either sleeps between samples or diffs against a state file from the
   previous invocation — the state-file pattern is the right one for Waybar,
   and the first run's since-boot fallback has to be documented, not hidden.
+
+## What the review and checks caught
+
+- **Test the optimized safe build.** ReleaseSafe still trapped on a CPU
+  counter sum and an oversized sleep interval that overflowed. That
+  feedback led to checked `std.math.add` and `std.math.mul` with ordinary
+  error handling. Non-finite load values also exposed why a JSON test
+  should decode the output, not just search for field names.
+- **Parse numbers in the representation you want.** Even a valid maximum
+  `u64` uptime rounded to 2⁶⁴ via `f64`, then trapped on conversion. The
+  parser now validates the fraction and reads whole seconds as an integer.
+- **Test the state transition, not just serialization.** Sequential
+  fixture runs verify that a bad metric leaves the baseline intact and a
+  write failure exits nonzero. The unit test keeps an old file descriptor
+  open across replacement to distinguish rename from in-place truncation.
+  Atomic replacement prevents partial reads but does not lock out writers.
+- **Make the feedback loop executable.** The first build rejected
+  `catch break` in a loop condition; compiling both the test and release
+  artifacts caught it before any push. The
+  [workflow](https://github.com/sumoward/learn-zig/blob/master/.github/workflows/ci.yml)
+  replaces the inert staged copy and runs formatting, both modules' tests,
+  a ReleaseSafe build and deterministic CLI checks.
 
 ## Summary
 
